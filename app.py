@@ -58,12 +58,11 @@ def is_valid_spectra_image(image_bytes):
 
 def find_overview_table_crop(img):
     """
-    Locates 'Trial Name' as the top-left origin, traces down to the thin horizontal
-    black bounding-box border line, and sets the right edge past 'MI-(1,4)'.
-    Returns a clean binarized grayscale crop of the table, or None if not found.
+    Uses 'Trial Name' as the top-left origin, finds the thin horizontal black
+    bounding-box line below the table, and bounds the right side past 'MI-(1,4)'.
+    Returns the grayscale crop of the table region, or None if not found.
     """
     h, w = img.shape[:2]
-    # Search the main data region (excluding top toolbar and bottom graph)
     search_x0 = int(w * 0.15)
     search_y0 = int(h * 0.25)
     search_x1 = int(w * 0.85)
@@ -71,10 +70,9 @@ def find_overview_table_crop(img):
 
     roi = img[search_y0:search_y1, search_x0:search_x1]
     roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    # Remove colored highlight fills (e.g., green selection bar) by thresholding high luminance
+    # Strip pastel row highlights (e.g. green selection row) while keeping text dark
     _, roi_clean = cv2.threshold(roi_gray, 200, 255, cv2.THRESH_BINARY)
 
-    # Upscale 2x for reliable word-level bounding boxes
     scale = 2
     roi_up = cv2.resize(roi_clean, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     data = pytesseract.image_to_data(roi_up, config=r'--oem 3 --psm 6', output_type=pytesseract.Output.DICT)
@@ -91,35 +89,26 @@ def find_overview_table_crop(img):
         wx = data['left'][i] // scale + search_x0
         wy = data['top'][i] // scale + search_y0
         ww = data['width'][i] // scale
-        wh = data['height'][i] // scale
 
-        # Locate "Trial" (followed by "Name") as origin
         if word.upper() == 'TRIAL':
-            next_word = data['text'][i + 1].strip().upper() if i + 1 < n_boxes else ''
-            if 'NAME' in next_word or origin_x is None:
-                origin_x = max(search_x0, wx - 12)
-                origin_y = max(search_y0, wy - 8)
+            origin_x = max(search_x0, wx - 10)
+            origin_y = max(search_y0, wy - 8)
 
-        # Locate the rightmost header column "MI-(1,4)" (or any MI-(1,x))
         if 'MI-(1,4)' in word.upper() or re.search(r'MI-\(1,\d+\)', word.upper()):
-            candidate_right = wx + ww + 25
+            candidate_right = min(w - 10, wx + ww + 30)
             if right_x is None or candidate_right > right_x:
                 right_x = candidate_right
 
     if origin_x is None or origin_y is None:
         return None
 
-    # Fallback right boundary if MI-(1,4) had minor OCR punctuation variance
-    if right_x is None or right_x <= origin_x + 200:
+    if right_x is None or right_x <= origin_x + 250:
         right_x = min(w - 10, origin_x + int(w * 0.42))
-    else:
-        right_x = min(w - 10, right_x)
 
-    # Trace downward from origin_y + 25px to find the thin horizontal black bounding box line
     full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     bottom_y = None
     scan_width = right_x - origin_x
-    for y in range(origin_y + 30, min(h - 10, int(h * 0.85))):
+    for y in range(origin_y + 35, min(h - 10, int(h * 0.85))):
         dark_pixels = np.sum(full_gray[y, origin_x:right_x] < 185)
         if dark_pixels > scan_width * 0.75:
             bottom_y = y
@@ -128,14 +117,11 @@ def find_overview_table_crop(img):
     if bottom_y is None:
         bottom_y = min(h - 10, int(h * 0.74))
 
-    table_crop = full_gray[origin_y:bottom_y, origin_x:right_x]
-    if table_crop.size == 0:
+    crop = full_gray[origin_y:bottom_y, origin_x:right_x]
+    if crop.size == 0:
         return None
 
-    # Upscale 3x and strip green selection highlight (light green has grayscale ~225, text is < 140)
-    table_up = cv2.resize(table_crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    _, table_bin = cv2.threshold(table_up, 195, 255, cv2.THRESH_BINARY)
-    return table_bin
+    return crop
 
 def is_valid_overview_image(image_bytes):
     """Screens an Overview screenshot during upload by locating the Trial Name table."""
@@ -143,8 +129,7 @@ def is_valid_overview_image(image_bytes):
     img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
     if img is None:
         return False
-    crop = find_overview_table_crop(img)
-    return crop is not None
+    return find_overview_table_crop(img) is not None
 
 def screen_uploaded_image(filename, img_bytes):
     """Routes image validation based on whether it is an Overview or Material screenshot."""
@@ -252,102 +237,218 @@ def extract_data_from_image(image_bytes, start_wl, end_wl, interval):
     df = pd.DataFrame([{'WL (nm)': k, 'Value': v} for k, v in data_dict.items() if v is not None])
     return df, True
 
-def parse_float_safe(val_str):
+def _parse_float(s):
     try:
-        return float(val_str.replace(',', '.'))
+        return float(s.replace(',', '.'))
     except ValueError:
-        return val_str
+        return None
 
-def normalize_illuminant(raw_illum):
-    """Standardizes OCR output for the 4 known illuminants."""
-    u = raw_illum.upper().replace(' ', '')
-    if 'TL84' in u:
+def _format_delta_metric(raw_str):
+    """Formats signed directional delta metrics like '0.10 L', '-0.89 G', or plain float '0.01'."""
+    s = raw_str.strip()
+    m = re.match(r'^([+-]?\d+\.\d+)\s*([LRGBD])?$', s, re.IGNORECASE)
+    if m:
+        num_str, dir_ch = m.groups()
+        num_val = _parse_float(num_str)
+        if num_val is None:
+            return s
+        if dir_ch:
+            return f"{num_val:.2f} {dir_ch.upper()}"
+        return num_val
+    return s
+
+def _normalize_sub_illuminant(tokens_text):
+    """Maps OCR text of a sub-row to TL84-10, F02-10 (CWF), or LEDB2-10."""
+    u = tokens_text.upper()
+    if 'TL84' in u or '84' in u:
         return 'TL84-10'
-    if 'F02' in u or 'CWF' in u:
+    if 'F02' in u or 'CWF' in u or '02' in u:
         return 'F02-10 (CWF)'
-    if 'LEDB2' in u or 'LED' in u:
+    if 'LED' in u or 'B2' in u:
         return 'LEDB2-10'
-    return raw_illum.strip()
+    return tokens_text.strip()
 
 def extract_overview_table(image_bytes, color_name):
-    """Extracts the Trial Name / DE* / MI table from a '<Color> Overview' screenshot."""
+    """
+    Extracts the Trial Name / Illuminance / DL*..DE* / MI-(1,2)..MI-(1,4) table
+    using word-level bounding boxes so columns never shift or scramble.
+    """
     file_bytes = np.asarray(bytearray(image_bytes), dtype=np.uint8)
     img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
     if img is None:
         return pd.DataFrame()
 
-    table_bin = find_overview_table_crop(img)
-    if table_bin is None:
+    crop = find_overview_table_crop(img)
+    if crop is None:
         return pd.DataFrame()
 
-    text = pytesseract.image_to_string(table_bin, config=r'--oem 3 --psm 6')
-    lines = [line.strip() for line in text.split('\n') if line.strip()]
+    # Clean green/pastel row backgrounds while preserving dark characters
+    _, clean_gray = cv2.threshold(crop, 200, 255, cv2.THRESH_BINARY)
+    scale = 3
+    up = cv2.resize(clean_gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    _, binary = cv2.threshold(up, 180, 255, cv2.THRESH_BINARY)
 
-    columns = ['Trial Name', 'Illuminance', 'DL*', 'Da*', 'Db*', 'DC*', 'DH*', 'DE*', 'MI-(1,2)', 'MI-(1,3)', 'MI-(1,4)']
-    rows = []
+    data = pytesseract.image_to_data(binary, config=r'--oem 3 --psm 6', output_type=pytesseract.Output.DICT)
 
-    # Matches: DL*, Da*, Db*, DC*, DH* (each with optional L/R/G/B/D), followed by DE* and optional MI floats
-    metrics_pattern = re.compile(
-        r'([+-]?\d+\.\d+\s*[LRGBD]?)\s+'      # DL*
-        r'([+-]?\d+\.\d+\s*[LRGBD]?)\s+'      # Da*
-        r'([+-]?\d+\.\d+\s*[LRGBD]?)\s+'      # Db*
-        r'([+-]?\d+\.\d+\s*[LRGBD]?)\s+'      # DC*
-        r'([+-]?\d+\.\d+\s*[LRGBD]?)\s+'      # DH*
-        r'(\d+\.\d+)'                         # DE*
-        r'(.*)$'                              # Optional MI-(1,2), MI-(1,3), MI-(1,4)
-    )
+    words = []
+    for i in range(len(data['text'])):
+        txt = data['text'][i].strip()
+        if not txt:
+            continue
+        x0 = data['left'][i] / scale
+        y0 = data['top'][i] / scale
+        w_box = data['width'][i] / scale
+        h_box = data['height'][i] / scale
+        words.append({
+            'text': txt,
+            'x0': x0,
+            'x1': x0 + w_box,
+            'xc': x0 + w_box / 2.0,
+            'y0': y0,
+            'y1': y0 + h_box,
+            'yc': y0 + h_box / 2.0,
+        })
 
-    def clean_metric(s):
-        s = s.strip()
-        s = re.sub(r'([+-]?\d+\.\d+)([LRGBD])', r'\1 \2', s)
-        parts = s.split()
-        try:
-            num = float(parts[0])
-            if num == 0.0:
-                return 0.0
-        except ValueError:
-            pass
-        return s
+    if not words:
+        return pd.DataFrame()
 
-    for line in lines:
-        if 'TRIAL NAME' in line.upper() or 'DL*' in line.upper():
+    # Find header words on the top row (y near top of crop)
+    header_words = [w for w in words if w['yc'] < 35]
+    col_centers = {
+        'Trial Name': None,
+        'DL*': None,
+        'Da*': None,
+        'Db*': None,
+        'DC*': None,
+        'DH*': None,
+        'DE*': None,
+        'MI-(1,2)': None,
+        'MI-(1,3)': None,
+        'MI-(1,4)': None,
+    }
+
+    for hw in header_words:
+        hu = hw['text'].upper()
+        if hu in ('TRIAL', 'NAME'):
+            col_centers['Trial Name'] = hw['x0']
+        elif 'DL' in hu:
+            col_centers['DL*'] = hw['xc']
+        elif 'DA' in hu:
+            col_centers['Da*'] = hw['xc']
+        elif 'DB' in hu:
+            col_centers['Db*'] = hw['xc']
+        elif 'DC' in hu:
+            col_centers['DC*'] = hw['xc']
+        elif 'DH' in hu:
+            col_centers['DH*'] = hw['xc']
+        elif 'DE' in hu:
+            col_centers['DE*'] = hw['xc']
+        elif '1,2' in hu or '(1,2' in hu:
+            col_centers['MI-(1,2)'] = hw['xc']
+        elif '1,3' in hu or '(1,3' in hu:
+            col_centers['MI-(1,3)'] = hw['xc']
+        elif '1,4' in hu or '(1,4' in hu:
+            col_centers['MI-(1,4)'] = hw['xc']
+
+    # Fallback column X positions if any header word had an OCR hiccup
+    trial_left = col_centers['Trial Name'] if col_centers['Trial Name'] is not None else 5.0
+    fallback_x = {
+        'DL*': trial_left + 215,
+        'Da*': trial_left + 295,
+        'Db*': trial_left + 375,
+        'DC*': trial_left + 455,
+        'DH*': trial_left + 535,
+        'DE*': trial_left + 615,
+        'MI-(1,2)': trial_left + 685,
+        'MI-(1,3)': trial_left + 755,
+        'MI-(1,4)': trial_left + 825,
+    }
+    for k, v in fallback_x.items():
+        if col_centers[k] is None:
+            col_centers[k] = v
+
+    metric_cols = ['DL*', 'Da*', 'Db*', 'DC*', 'DH*', 'DE*', 'MI-(1,2)', 'MI-(1,3)', 'MI-(1,4)']
+
+    def assign_metric_col(xc):
+        return min(metric_cols, key=lambda c: abs(xc - col_centers[c]))
+
+    # Filter out header row words and group remaining words into visual rows by yc
+    body_words = [w for w in words if w['yc'] >= 35]
+    body_words.sort(key=lambda w: w['yc'])
+
+    visual_rows = []
+    for w in body_words:
+        placed = False
+        for r in visual_rows:
+            if abs(w['yc'] - r['yc']) <= 9.0:
+                r['words'].append(w)
+                r['yc'] = sum(item['yc'] for item in r['words']) / len(r['words'])
+                placed = True
+                break
+        if not placed:
+            visual_rows.append({'yc': w['yc'], 'words': [w]})
+
+    output_columns = [
+        'Trial Name', 'Illuminance',
+        'DL*', 'Da*', 'Db*', 'DC*', 'DH*', 'DE*',
+        'MI-(1,2)', 'MI-(1,3)', 'MI-(1,4)'
+    ]
+    parsed_rows = []
+    current_trial = None
+
+    for r in visual_rows:
+        r_words = sorted(r['words'], key=lambda w: w['x0'])
+        # Left-side words (before DL* column) are Trial Name or sub-illuminant label
+        left_cutoff = col_centers['DL*'] - 35
+        left_tokens = [w['text'] for w in r_words if w['xc'] < left_cutoff]
+        right_tokens = [w for w in r_words if w['xc'] >= left_cutoff]
+
+        if not left_tokens and not right_tokens:
             continue
 
-        m = metrics_pattern.search(line)
-        if not m:
-            continue
+        left_str = " ".join(left_tokens).strip()
 
-        prefix = line[:m.start()].strip()
-        dl, da, db, dc, dh, de_str, trailing = m.groups()
+        # Assign right-side tokens into metric columns
+        buckets = {c: [] for c in metric_cols}
+        for rw in right_tokens:
+            col_key = assign_metric_col(rw['xc'])
+            buckets[col_key].append(rw['text'])
 
-        dl_c = clean_metric(dl)
-        da_c = clean_metric(da)
-        db_c = clean_metric(db)
-        dc_c = clean_metric(dc)
-        dh_c = clean_metric(dh)
-        de_val = parse_float_safe(de_str)
+        # Determine if this row is a primary Trial Name row (e.g. OliveDrab_XE) or illuminant sub-row
+        is_trial_row = ('_' in left_str) or (
+            color_name.lower() in left_str.lower() and not any(k in left_str.upper() for k in ['TL84', 'F02', 'CWF', 'LED'])
+        )
 
-        mi_vals = [parse_float_safe(x) for x in re.findall(r'\d+\.\d+', trailing)]
-        while len(mi_vals) < 3:
-            mi_vals.append(None)
-        mi_vals = mi_vals[:3]
-
-        # Primary trial row (<ColorName>_<MaterialName>) has D65 illuminance + MI values
-        is_sub_illuminant = any(k in prefix.upper() for k in ['TL84', 'F02', 'CWF', 'LED'])
-        if not is_sub_illuminant and ('_' in prefix or prefix.lower().startswith(color_name.lower())):
-            trial_name = prefix.replace(' ', '_')
-            illuminance = 'D65'
+        if is_trial_row and left_str:
+            current_trial = left_str.replace(' ', '_')
+            trial_cell = current_trial
+            illum_cell = 'D65'
         else:
-            trial_name = None
-            illuminance = normalize_illuminant(prefix)
-            mi_vals = [None, None, None]
+            trial_cell = None
+            illum_cell = _normalize_sub_illuminant(left_str) if left_str else None
 
-        rows.append([trial_name, illuminance, dl_c, da_c, db_c, dc_c, dh_c, de_val] + mi_vals)
+        row_dict = {
+            'Trial Name': trial_cell,
+            'Illuminance': illum_cell,
+        }
 
-    if not rows:
+        for c in ['DL*', 'Da*', 'Db*', 'DC*', 'DH*']:
+            joined = " ".join(buckets[c]).strip()
+            row_dict[c] = _format_delta_metric(joined) if joined else None
+
+        for c in ['DE*', 'MI-(1,2)', 'MI-(1,3)', 'MI-(1,4)']:
+            joined = "".join(buckets[c]).strip()
+            m_num = re.search(r'[+-]?\d+\.\d+', joined)
+            row_dict[c] = _parse_float(m_num.group(0)) if m_num else None
+
+        # Keep row only if at least one delta/MI metric was captured
+        if any(row_dict[c] is not None for c in metric_cols):
+            parsed_rows.append([row_dict[col] for col in output_columns])
+
+    if not parsed_rows:
         return pd.DataFrame()
 
-    return pd.DataFrame(rows, columns=columns)
+    return pd.DataFrame(parsed_rows, columns=output_columns)
 
 
 # --- Streamlit UI ---
@@ -570,7 +671,6 @@ if st.session_state.batches:
                 color = parts[0].strip()
                 material = parts[1].strip()
                 
-                # Handle "<Color> Overview" files separately
                 if material.lower() == 'overview':
                     overview_df = extract_overview_table(file_data['bytes'], color)
                     if not overview_df.empty:
@@ -618,7 +718,7 @@ if st.session_state.batches:
                             merged_df = merged_df.sort_values('WL (nm)').reset_index(drop=True)
                             merged_df.to_excel(writer, sheet_name=color, index=False, startrow=0, startcol=0)
                             
-                            # Place Overview table on Row 2 (startrow=1), 2 columns right of last reflectance col
+                            # Start Row 2 (startrow=1), 2 columns right of last reflectance column (1 blank column between)
                             if color in overview_groups:
                                 overview_start_col = len(merged_df.columns) + 1
                                 overview_groups[color].to_excel(
